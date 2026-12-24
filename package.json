@@ -1,0 +1,15 @@
+{
+  "name": "gtav-coastal-ws-server",
+  "version": "1.0.0",
+  "description": "General WebSocket multiplayer server with room codes, vehicle mechanics, and solid human-vs-human collision.",
+  "main": "server.js",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
