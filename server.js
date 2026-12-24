@@ -369,6 +369,7 @@ wss.on("connection", (ws, req) => {
   const requestedRoom = url.searchParams.get("room") || "";
   const forceCreate = url.searchParams.get("create") === "1";
   const rawName = (url.searchParams.get("name") || "").trim().slice(0, 18);
+  const rawChar = (url.searchParams.get("char") || "").trim().toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 20);
 
   const result = findOrCreateRoom(requestedRoom, forceCreate);
   if (result.error) {
@@ -393,7 +394,7 @@ wss.on("connection", (ws, req) => {
     yaw: 0,
     r: DEFAULT_HUMAN_RADIUS,
     h: DEFAULT_HUMAN_HEIGHT,
-    charKey: "franklin",
+    charKey: rawChar || "franklin",
     anim: "idle",
     vehId: -1,
     seat: -1, // -1 on foot, 0 driver, 1+ passenger
