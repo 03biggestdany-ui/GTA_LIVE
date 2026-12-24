@@ -18,7 +18,7 @@ const { WebSocketServer, WebSocket } = require("ws");
 const PORT = Number(process.env.PORT) || 3000;
 const MAX_PER_ROOM = 5;
 const MAX_ROOMS = 100;
-const TICK_MS = 100; // 10 Hz batched broadcasts
+const TICK_MS = 50;  // 20 Hz fixed tick loop for silky-smooth motion
 const HEARTBEAT_MS = 25000;
 const IDLE_WARN_MS = 120000;       // 2 min with no active actions -> warn players
 const IDLE_CLOSE_MS = 60000;       // 60 s countdown after warning -> close room
@@ -153,6 +153,9 @@ function serializeVehicle(v) {
     rx: round3(v.rx),
     ry: round3(v.ry),
     rz: round3(v.rz),
+    vx: round2(v.vx || 0),
+    vy: round2(v.vy || 0),
+    vz: round2(v.vz || 0),
     spd: round2(v.spd),
     dead: v.engineDead ? 1 : 0,
     sunk: v.sunk ? 1 : 0,
@@ -190,6 +193,9 @@ function getOrCreateVehicle(room, vehId, fallbackPlayer, maxSeats) {
       rx: 0,
       ry: fallbackPlayer ? fallbackPlayer.yaw : 0,
       rz: 0,
+      vx: 0,
+      vy: 0,
+      vz: 0,
       spd: 0,
       engineDead: false,
       sunk: false,
@@ -362,9 +368,10 @@ const server = http.createServer((req, res) => {
   res.end("Not found");
 });
 
-const wss = new WebSocketServer({ server, maxPayload: 16 * 1024 });
+const wss = new WebSocketServer({ server, maxPayload: 16 * 1024, perMessageDeflate: false });
 
 wss.on("connection", (ws, req) => {
+  try { if (req.socket && req.socket.setNoDelay) req.socket.setNoDelay(true); } catch {}
   const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
   const requestedRoom = url.searchParams.get("room") || "";
   const forceCreate = url.searchParams.get("create") === "1";
@@ -509,6 +516,9 @@ wss.on("connection", (ws, req) => {
           v.rx = clampNum(m.vs.rx, -Math.PI * 2, Math.PI * 2, v.rx);
           v.ry = clampNum(m.vs.ry, -Math.PI * 4, Math.PI * 4, v.ry);
           v.rz = clampNum(m.vs.rz, -Math.PI * 2, Math.PI * 2, v.rz);
+          v.vx = clampNum(m.vs.vx, -MAX_VEH_SPEED, MAX_VEH_SPEED, v.vx || 0);
+          v.vy = clampNum(m.vs.vy, -MAX_VEH_SPEED, MAX_VEH_SPEED, v.vy || 0);
+          v.vz = clampNum(m.vs.vz, -MAX_VEH_SPEED, MAX_VEH_SPEED, v.vz || 0);
           v.spd = clampNum(m.vs.spd, -MAX_VEH_SPEED, MAX_VEH_SPEED, v.spd);
           v.engineDead = Boolean(m.vs.dead);
           v.sunk = Boolean(m.vs.sunk);
