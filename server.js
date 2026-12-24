@@ -20,6 +20,9 @@ const MAX_PER_ROOM = 5;
 const MAX_ROOMS = 100;
 const TICK_MS = 100; // 10 Hz batched broadcasts
 const HEARTBEAT_MS = 25000;
+const IDLE_WARN_MS = 120000;       // 2 min with no active actions -> warn players
+const IDLE_CLOSE_MS = 60000;       // 60 s countdown after warning -> close room
+const IDLE_WARN_STEP_MS = 5000;    // refresh countdown every 5 s
 
 // Real-world default measurements & thresholds (meters, m/s)
 const DEFAULT_HUMAN_RADIUS = 0.38; // average shoulder half-width
@@ -58,6 +61,9 @@ function makeRoom() {
     vehicles: new Map(),
     dirtyPlayers: new Set(),
     dirtyVehicles: new Set(),
+    lastActionAt: Date.now(),
+    idleWarnedAt: 0,
+    lastWarnSentAt: 0,
   };
 }
 
@@ -208,34 +214,41 @@ function getExitOffset(v, side = -1, dist = 1.8) {
 }
 
 // Remove player from driver or passenger seat of any vehicle
-function releasePlayerFromVehicles(room, playerId, promotePassenger = true) {
+function releasePlayerFromVehicles(room, playerId, promotePassenger = true, emitLock = true) {
   for (const v of room.vehicles.values()) {
     let changed = false;
     if (v.driverId === playerId) {
       v.driverId = null;
-      v.spd = 0;
+      if (!promotePassenger || v.passengers.length === 0) v.spd = 0;
       changed = true;
-      // If a passenger is inside when the driver leaves, promote them to driver!
+      // If passengers are inside when the driver leaves, promote the first alive connected passenger!
       if (promotePassenger && v.passengers.length > 0) {
-        const nextId = v.passengers.shift();
-        const nextPlayer = room.players.get(nextId);
-        if (nextPlayer && !nextPlayer.dead) {
-          v.driverId = nextId;
-          nextPlayer.vehId = v.id;
-          nextPlayer.seat = 0;
-          room.dirtyPlayers.add(nextId);
-          send(nextPlayer.ws, { t: "v_promoted", v: v.id, ps: v.passengers });
+        while (v.passengers.length > 0) {
+          const nextId = v.passengers.shift();
+          const nextPlayer = room.players.get(nextId);
+          if (nextPlayer && !nextPlayer.dead) {
+            v.driverId = nextId;
+            nextPlayer.vehId = v.id;
+            nextPlayer.seat = 0;
+            room.dirtyPlayers.add(nextId);
+            send(nextPlayer.ws, { t: "v_promoted", v: v.id, ps: v.passengers, spd: round2(v.spd) });
+            break;
+          }
         }
+        if (!v.driverId) v.spd = 0;
       }
-      broadcast(room, { t: "v_lock", v: v.id, d: v.driverId, ps: v.passengers });
     }
     const pIdx = v.passengers.indexOf(playerId);
     if (pIdx !== -1) {
       v.passengers.splice(pIdx, 1);
       changed = true;
-      broadcast(room, { t: "v_lock", v: v.id, d: v.driverId, ps: v.passengers });
     }
-    if (changed) room.dirtyVehicles.add(v.id);
+    if (changed) {
+      room.dirtyVehicles.add(v.id);
+      if (emitLock) {
+        broadcast(room, { t: "v_lock", v: v.id, d: v.driverId, ps: v.passengers });
+      }
+    }
   }
 }
 
@@ -243,7 +256,7 @@ function releasePlayerFromVehicles(room, playerId, promotePassenger = true) {
 function resolveHumanCollisions(room) {
   const onFoot = [];
   for (const p of room.players.values()) {
-    if (p.vehId === -1 && !p.dead) onFoot.push(p);
+    if (p.hasSpawned && p.vehId === -1 && !p.dead) onFoot.push(p);
   }
   if (onFoot.length < 2) return;
 
@@ -298,6 +311,15 @@ function resolveHumanCollisions(room) {
         room.dirtyPlayers.add(b.id);
       }
     }
+  }
+}
+
+function markRoomActive(room) {
+  room.lastActionAt = Date.now();
+  if (room.idleWarnedAt > 0) {
+    room.idleWarnedAt = 0;
+    room.lastWarnSentAt = 0;
+    broadcast(room, { t: "idle_cancel" });
   }
 }
 
@@ -377,6 +399,7 @@ wss.on("connection", (ws, req) => {
     seat: -1, // -1 on foot, 0 driver, 1+ passenger
     hp: 100,
     dead: false,
+    hasSpawned: false,
     lastUpdateAt: Date.now(),
   };
 
@@ -386,6 +409,7 @@ wss.on("connection", (ws, req) => {
   });
 
   room.players.set(id, player);
+  markRoomActive(room);
 
   send(ws, {
     t: "init",
@@ -419,6 +443,8 @@ wss.on("connection", (ws, req) => {
 
     // 1. State update (+ optional driven vehicle state if seat === 0)
     if (m.t === "u") {
+      const prevXForIdle = player.x;
+      const prevZForIdle = player.z;
       const dt = Math.max(0.02, Math.min(0.5, (now - player.lastUpdateAt) / 1000));
       player.lastUpdateAt = now;
 
@@ -442,7 +468,7 @@ wss.on("connection", (ws, req) => {
         const dz = nz - player.z;
         const dist = Math.hypot(dx, dz);
 
-        if (dist > maxDist && !(player.x === 0 && player.z === 0)) {
+        if (player.hasSpawned && !m.respawn && dist > maxDist) {
           const scale = maxDist / dist;
           player.x += dx * scale;
           player.z += dz * scale;
@@ -451,6 +477,7 @@ wss.on("connection", (ws, req) => {
           player.z = nz;
         }
         player.y = ny;
+        player.hasSpawned = true;
       }
 
       player.vx = clampNum(m.vx, -MAX_VEH_SPEED, MAX_VEH_SPEED, player.vx);
@@ -461,6 +488,10 @@ wss.on("connection", (ws, req) => {
       if (typeof m.r === "number") player.r = clampNum(m.r, MIN_RADIUS, MAX_RADIUS, player.r);
       if (typeof m.h === "number") player.h = clampNum(m.h, 0.5, 3.0, player.h);
       if (typeof m.c === "string") player.charKey = m.c.slice(0, 16);
+      const movedDist = Math.hypot(player.x - prevXForIdle, player.z - prevZForIdle);
+      if (movedDist > 0.15 || (typeof m.a === "string" && m.a !== player.anim && m.a !== "idle")) {
+        markRoomActive(room);
+      }
       if (typeof m.a === "string") player.anim = m.a.slice(0, 20);
       if (typeof m.hp === "number") player.hp = clampNum(m.hp, 0, 100, player.hp);
       if (m.dead !== undefined) player.dead = Boolean(m.dead);
@@ -501,6 +532,8 @@ wss.on("connection", (ws, req) => {
 
     // 2. Enter an unoccupied driver seat
     if (m.t === "v_enter" && Number.isInteger(m.v) && m.v >= 0 && m.v < 256) {
+      markRoomActive(room);
+      if (player.dead) return;
       const v = getOrCreateVehicle(room, m.v, player, m.ms);
 
       if (v.driverId && v.driverId !== id) {
@@ -513,7 +546,7 @@ wss.on("connection", (ws, req) => {
         return;
       }
 
-      releasePlayerFromVehicles(room, id, false);
+      releasePlayerFromVehicles(room, id, false, false);
       v.driverId = id;
       player.vehId = m.v;
       player.seat = 0;
@@ -525,6 +558,7 @@ wss.on("connection", (ws, req) => {
 
     // 3. Real-life pull-out / carjack: allowed ONLY when close to door & vehicle is slow
     if (m.t === "v_jack" && Number.isInteger(m.v) && m.v >= 0 && m.v < 256) {
+      markRoomActive(room);
       if (player.dead) return;
       const v = room.vehicles.get(m.v);
       if (!v) {
@@ -533,7 +567,7 @@ wss.on("connection", (ws, req) => {
       }
       if (!v.driverId) {
         // Nobody inside — just let them enter normally
-        releasePlayerFromVehicles(room, id, false);
+        releasePlayerFromVehicles(room, id, false, false);
         v.driverId = id;
         player.vehId = v.id;
         player.seat = 0;
@@ -581,7 +615,7 @@ wss.on("connection", (ws, req) => {
       }
 
       // Transfer control to the player who pulled them out
-      releasePlayerFromVehicles(room, id, false);
+      releasePlayerFromVehicles(room, id, false, false);
       v.driverId = id;
       v.spd = 0;
       player.vehId = v.id;
@@ -602,6 +636,7 @@ wss.on("connection", (ws, req) => {
 
     // 4. Request a ride from a nearby driver (carry me along!)
     if (m.t === "ride_req" && Number.isInteger(m.v) && m.v >= 0 && m.v < 256) {
+      markRoomActive(room);
       if (player.dead || player.vehId >= 0) return;
       const v = room.vehicles.get(m.v);
       if (!v || !v.driverId || v.driverId === id) {
@@ -635,6 +670,7 @@ wss.on("connection", (ws, req) => {
 
     // 5. Driver responds to a ride request (accept / decline)
     if (m.t === "ride_res" && Number.isInteger(m.v) && typeof m.to === "string") {
+      markRoomActive(room);
       const v = room.vehicles.get(m.v);
       if (!v || v.driverId !== id) return;
       const requester = room.players.get(m.to);
@@ -642,6 +678,10 @@ wss.on("connection", (ws, req) => {
 
       if (!m.ok) {
         send(requester.ws, { t: "ride_res", v: v.id, ok: false, msg: "Driver declined your ride" });
+        return;
+      }
+      if (requester.dead || requester.vehId >= 0) {
+        send(requester.ws, { t: "ride_res", v: v.id, ok: false, msg: "You can't enter a lift right now" });
         return;
       }
       if (v.passengers.length >= Math.max(0, v.maxSeats - 1)) {
@@ -654,7 +694,7 @@ wss.on("connection", (ws, req) => {
         return;
       }
 
-      releasePlayerFromVehicles(room, requester.id);
+      releasePlayerFromVehicles(room, requester.id, false, false);
       v.passengers.push(requester.id);
       const seatIdx = v.passengers.length; // 1, 2, 3...
       requester.vehId = v.id;
@@ -674,6 +714,7 @@ wss.on("connection", (ws, req) => {
 
     // 6. Driver can drop off / eject a passenger when moving slowly
     if (m.t === "v_kick" && Number.isInteger(m.v) && typeof m.to === "string") {
+      markRoomActive(room);
       const v = room.vehicles.get(m.v);
       if (!v || v.driverId !== id) return;
       if (Math.abs(v.spd) > JACK_MAX_SPEED) {
@@ -702,6 +743,7 @@ wss.on("connection", (ws, req) => {
 
     // 7. Exit driver or passenger seat
     if (m.t === "v_exit") {
+      markRoomActive(room);
       releasePlayerFromVehicles(room, id, true);
       player.vehId = -1;
       player.seat = -1;
@@ -711,6 +753,7 @@ wss.on("connection", (ws, req) => {
 
     // 8. General lightweight event relay (punch dmg, PvP race, horn, etc.)
     if (m.t === "ev" && typeof m.k === "string") {
+      markRoomActive(room);
       const payload = { t: "ev", from: id, k: m.k.slice(0, 24), d: m.d ?? null };
       if (m.d && typeof m.d === "object" && typeof m.d.to === "string") {
         const target = room.players.get(m.d.to);
@@ -731,6 +774,29 @@ const tickInterval = setInterval(() => {
     if (room.players.size === 0) {
       rooms.delete(roomId);
       continue;
+    }
+
+    // Smart inactivity warning & auto-close so empty/AFK rooms never waste capacity
+    const nowTick = Date.now();
+    const idleFor = nowTick - room.lastActionAt;
+    if (idleFor >= IDLE_WARN_MS) {
+      if (room.idleWarnedAt === 0) {
+        room.idleWarnedAt = nowTick;
+        room.lastWarnSentAt = 0;
+      }
+      const remainingMs = IDLE_CLOSE_MS - (nowTick - room.idleWarnedAt);
+      if (remainingMs <= 0) {
+        broadcast(room, { t: "err", msg: "Room closed due to inactivity" });
+        for (const p of room.players.values()) {
+          try { p.ws.close(1000, "Room closed due to inactivity"); } catch {}
+        }
+        rooms.delete(roomId);
+        continue;
+      }
+      if (nowTick - room.lastWarnSentAt >= IDLE_WARN_STEP_MS) {
+        room.lastWarnSentAt = nowTick;
+        broadcast(room, { t: "idle_warn", secsLeft: Math.ceil(remainingMs / 1000) });
+      }
     }
 
     resolveHumanCollisions(room);
