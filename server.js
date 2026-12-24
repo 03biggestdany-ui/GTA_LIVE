@@ -130,6 +130,7 @@ function serializePlayer(p) {
     a: p.anim,
     v: p.vehId, // -1 if on foot
     s: p.seat,  // -1 on foot, 0 driver, 1+ passenger
+    hp: Math.round(p.hp ?? 100),
     dead: p.dead ? 1 : 0,
   };
 }
@@ -207,18 +208,32 @@ function getExitOffset(v, side = -1, dist = 1.8) {
 }
 
 // Remove player from driver or passenger seat of any vehicle
-function releasePlayerFromVehicles(room, playerId) {
+function releasePlayerFromVehicles(room, playerId, promotePassenger = true) {
   for (const v of room.vehicles.values()) {
     let changed = false;
     if (v.driverId === playerId) {
       v.driverId = null;
       v.spd = 0;
       changed = true;
+      // If a passenger is inside when the driver leaves, promote them to driver!
+      if (promotePassenger && v.passengers.length > 0) {
+        const nextId = v.passengers.shift();
+        const nextPlayer = room.players.get(nextId);
+        if (nextPlayer && !nextPlayer.dead) {
+          v.driverId = nextId;
+          nextPlayer.vehId = v.id;
+          nextPlayer.seat = 0;
+          room.dirtyPlayers.add(nextId);
+          send(nextPlayer.ws, { t: "v_promoted", v: v.id, ps: v.passengers });
+        }
+      }
+      broadcast(room, { t: "v_lock", v: v.id, d: v.driverId, ps: v.passengers });
     }
     const pIdx = v.passengers.indexOf(playerId);
     if (pIdx !== -1) {
       v.passengers.splice(pIdx, 1);
       changed = true;
+      broadcast(room, { t: "v_lock", v: v.id, d: v.driverId, ps: v.passengers });
     }
     if (changed) room.dirtyVehicles.add(v.id);
   }
@@ -360,6 +375,7 @@ wss.on("connection", (ws, req) => {
     anim: "idle",
     vehId: -1,
     seat: -1, // -1 on foot, 0 driver, 1+ passenger
+    hp: 100,
     dead: false,
     lastUpdateAt: Date.now(),
   };
@@ -446,6 +462,7 @@ wss.on("connection", (ws, req) => {
       if (typeof m.h === "number") player.h = clampNum(m.h, 0.5, 3.0, player.h);
       if (typeof m.c === "string") player.charKey = m.c.slice(0, 16);
       if (typeof m.a === "string") player.anim = m.a.slice(0, 20);
+      if (typeof m.hp === "number") player.hp = clampNum(m.hp, 0, 100, player.hp);
       if (m.dead !== undefined) player.dead = Boolean(m.dead);
 
       room.dirtyPlayers.add(id);
@@ -496,7 +513,7 @@ wss.on("connection", (ws, req) => {
         return;
       }
 
-      releasePlayerFromVehicles(room, id);
+      releasePlayerFromVehicles(room, id, false);
       v.driverId = id;
       player.vehId = m.v;
       player.seat = 0;
@@ -516,7 +533,7 @@ wss.on("connection", (ws, req) => {
       }
       if (!v.driverId) {
         // Nobody inside — just let them enter normally
-        releasePlayerFromVehicles(room, id);
+        releasePlayerFromVehicles(room, id, false);
         v.driverId = id;
         player.vehId = v.id;
         player.seat = 0;
@@ -564,7 +581,7 @@ wss.on("connection", (ws, req) => {
       }
 
       // Transfer control to the player who pulled them out
-      releasePlayerFromVehicles(room, id);
+      releasePlayerFromVehicles(room, id, false);
       v.driverId = id;
       v.spd = 0;
       player.vehId = v.id;
@@ -685,20 +702,22 @@ wss.on("connection", (ws, req) => {
 
     // 7. Exit driver or passenger seat
     if (m.t === "v_exit") {
-      releasePlayerFromVehicles(room, id);
+      releasePlayerFromVehicles(room, id, true);
       player.vehId = -1;
       player.seat = -1;
       room.dirtyPlayers.add(id);
       return;
     }
 
-    // 8. General lightweight event relay (horn, punch, wave, chat ping, etc.)
+    // 8. General lightweight event relay (punch dmg, PvP race, horn, etc.)
     if (m.t === "ev" && typeof m.k === "string") {
-      broadcast(
-        room,
-        { t: "ev", from: id, k: m.k.slice(0, 24), d: m.d ?? null },
-        id
-      );
+      const payload = { t: "ev", from: id, k: m.k.slice(0, 24), d: m.d ?? null };
+      if (m.d && typeof m.d === "object" && typeof m.d.to === "string") {
+        const target = room.players.get(m.d.to);
+        if (target) send(target.ws, payload);
+      } else {
+        broadcast(room, payload, id);
+      }
     }
   });
 
